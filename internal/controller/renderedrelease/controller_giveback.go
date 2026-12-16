@@ -58,6 +58,15 @@ func addClaimedLabel(ctx context.Context, planeClient client.Client, live *unstr
 // An apply without the fields can't do this: it removes what only the release set, and is
 // rejected where that is required.
 func giveBack(ctx context.Context, planeClient client.Client, live *unstructured.Unstructured) error {
+	return giveBackWithNotFoundPolicy(ctx, planeClient, live, false)
+}
+
+func giveBackAfterMappedList(ctx context.Context, planeClient client.Client, live *unstructured.Unstructured) error {
+	return giveBackWithNotFoundPolicy(ctx, planeClient, live, true)
+}
+
+func giveBackWithNotFoundPolicy(ctx context.Context, planeClient client.Client, live *unstructured.Unstructured,
+	returnNotFound bool) error {
 	// The server ignores the removal of the only managedFields entry. The label has an entry
 	// of its own, which goes with it, so there is another one to leave until then.
 	if !hasClaimedLabel(live) {
@@ -72,7 +81,7 @@ func giveBack(ctx context.Context, planeClient client.Client, live *unstructured
 		return fmt.Errorf("failed to give back %s: %w", describeObject(live), err)
 	}
 	err = planeClient.Patch(ctx, sameObject(live), client.RawPatch(types.JSONPatchType, patch))
-	if client.IgnoreNotFound(err) != nil {
+	if err != nil && (returnNotFound || client.IgnoreNotFound(err) != nil) {
 		return fmt.Errorf("failed to give back %s: %w", describeObject(live), err)
 	}
 	return nil
