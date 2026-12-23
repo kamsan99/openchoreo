@@ -2044,24 +2044,28 @@ type giveBackPatchTestClient struct {
 	calls      []giveBackPatchCall
 	failOnCall int
 	failWith   error
+	onPatch    func(client.Object) error
 }
 
-func (c *giveBackPatchTestClient) Patch(_ context.Context, _ client.Object, patch client.Patch, _ ...client.PatchOption) error {
-	return c.recordPatch(patch, nil)
+func (c *giveBackPatchTestClient) Patch(_ context.Context, obj client.Object, patch client.Patch, _ ...client.PatchOption) error {
+	return c.recordPatch(obj, patch, nil)
 }
 
-func (c *giveBackPatchTestClient) PatchWithResourceMapping(_ context.Context, _ client.Object,
+func (c *giveBackPatchTestClient) PatchWithResourceMapping(_ context.Context, obj client.Object,
 	mapping kubernetesClient.APIResourceMapping, patch client.Patch, _ ...client.PatchOption) error {
-	return c.recordPatch(patch, &mapping)
+	return c.recordPatch(obj, patch, &mapping)
 }
 
-func (c *giveBackPatchTestClient) recordPatch(patch client.Patch,
+func (c *giveBackPatchTestClient) recordPatch(obj client.Object, patch client.Patch,
 	mapping *kubernetesClient.APIResourceMapping) error {
 	c.calls = append(c.calls, giveBackPatchCall{
 		patchType: string(patch.Type()), mapping: mapping,
 	})
 	if c.failOnCall == len(c.calls) {
 		return c.failWith
+	}
+	if c.onPatch != nil {
+		return c.onPatch(obj)
 	}
 	return nil
 }
@@ -2163,6 +2167,63 @@ func TestCleanUpPropagatesNotFoundForGiveBackOfDiscoveredObject(t *testing.T) {
 	require.NotNil(t, plane.calls[0].mapping)
 	assert.Equal(t, mapping, *plane.calls[0].mapping)
 	assert.Equal(t, "application/json-patch+json", plane.calls[0].patchType)
+}
+
+func TestGiveBackStopsWhenTrackingLabelsChangeDuringClaimApply(t *testing.T) {
+	mapping := kubernetesClient.APIResourceMapping{
+		GVK:        schema.GroupVersionKind{Group: "people.example.com", Version: "v2", Kind: "Person"},
+		GVR:        schema.GroupVersionResource{Group: "people.example.com", Version: "v2", Resource: "people"},
+		Namespaced: true,
+	}
+
+	for _, mapped := range []bool{false, true} {
+		name := "ordinary"
+		if mapped {
+			name = "mapped"
+		}
+		t.Run(name, func(t *testing.T) {
+			listedLabels := map[string]string{
+				labels.LabelKeyManagedBy:                 ControllerName,
+				labels.LabelKeyRenderedReleaseResourceID: "person",
+				labels.LabelKeyRenderedReleaseUID:        "old-release-uid",
+				labels.LabelKeyRenderedReleaseName:       "old-release",
+				labels.LabelKeyRenderedReleaseNamespace:  "releases",
+			}
+			obj := &unstructured.Unstructured{Object: map[string]any{
+				"metadata": map[string]any{"name": "alice", "namespace": "tenant", "uid": "uid-1"},
+			}}
+			obj.SetGroupVersionKind(mapping.GVK)
+			obj.SetLabels(listedLabels)
+
+			plane := &giveBackPatchTestClient{onPatch: func(obj client.Object) error {
+				returned := obj.(*unstructured.Unstructured)
+				responseLabels := make(map[string]string, len(listedLabels)+1)
+				for key, value := range listedLabels {
+					responseLabels[key] = value
+				}
+				responseLabels[labels.LabelKeyClaimed] = "true"
+				responseLabels[labels.LabelKeyRenderedReleaseUID] = "successor-release-uid"
+				returned.SetLabels(responseLabels)
+				return nil
+			}}
+			mappings := map[schema.GroupVersionKind]kubernetesClient.APIResourceMapping(nil)
+			if mapped {
+				mappings = map[schema.GroupVersionKind]kubernetesClient.APIResourceMapping{mapping.GVK: mapping}
+			}
+
+			err := (&Reconciler{}).cleanUp(context.Background(), plane,
+				cleanup{giveBack: []*unstructured.Unstructured{obj}}, mappings)
+			require.ErrorContains(t, err, "tracking labels changed while adding the claimed label")
+			require.Len(t, plane.calls, 1, "do not send the give-back JSON Patch after ownership changes")
+			assert.Equal(t, string(client.Apply.Type()), plane.calls[0].patchType)
+			if mapped {
+				require.NotNil(t, plane.calls[0].mapping)
+				assert.Equal(t, mapping, *plane.calls[0].mapping)
+			} else {
+				assert.Nil(t, plane.calls[0].mapping)
+			}
+		})
+	}
 }
 
 type cleanupDeleteTestClient struct {

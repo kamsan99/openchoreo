@@ -39,6 +39,19 @@ func hasClaimedLabel(obj *unstructured.Unstructured) bool {
 	return found
 }
 
+func trackingLabelsMatch(listed, returned *unstructured.Unstructured) bool {
+	listedLabels := listed.GetLabels()
+	returnedLabels := returned.GetLabels()
+	for _, key := range trackingLabels {
+		listedValue, listedFound := listedLabels[key]
+		returnedValue, returnedFound := returnedLabels[key]
+		if listedFound != returnedFound || listedValue != returnedValue {
+			return false
+		}
+	}
+	return true
+}
+
 // addClaimedLabel adds the claimed label to a live object, and returns the object as it is
 // then. The request names the object by UID: without it, the apply would create an object
 // with nothing but the label in place of one that has just been deleted.
@@ -96,6 +109,9 @@ func giveBackWithNotFoundPolicy(ctx context.Context, planeClient client.Client, 
 		labeled, err := addClaimedLabelWithMapping(ctx, planeClient, live, mapping)
 		if err != nil {
 			return err
+		}
+		if !trackingLabelsMatch(live, labeled) {
+			return fmt.Errorf("failed to give back %s: tracking labels changed while adding the claimed label", describeObject(live))
 		}
 		live = labeled
 	}
