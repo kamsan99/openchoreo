@@ -7,6 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -2033,7 +2036,7 @@ func TestBuildResourceStatusReadsDesiredVersionAndNamespace(t *testing.T) {
 
 type giveBackPatchCall struct {
 	patchType string
-	data      []byte
+	mapping   *kubernetesClient.APIResourceMapping
 }
 
 type giveBackPatchTestClient struct {
@@ -2043,24 +2046,64 @@ type giveBackPatchTestClient struct {
 	failWith   error
 }
 
-func (c *giveBackPatchTestClient) Patch(_ context.Context, obj client.Object, patch client.Patch, _ ...client.PatchOption) error {
-	data, err := patch.Data(obj)
-	if err != nil {
-		return err
-	}
-	c.calls = append(c.calls, giveBackPatchCall{patchType: string(patch.Type()), data: append([]byte(nil), data...)})
+func (c *giveBackPatchTestClient) Patch(_ context.Context, _ client.Object, patch client.Patch, _ ...client.PatchOption) error {
+	return c.recordPatch(patch, nil)
+}
+
+func (c *giveBackPatchTestClient) PatchWithResourceMapping(_ context.Context, _ client.Object,
+	mapping kubernetesClient.APIResourceMapping, patch client.Patch, _ ...client.PatchOption) error {
+	return c.recordPatch(patch, &mapping)
+}
+
+func (c *giveBackPatchTestClient) recordPatch(patch client.Patch,
+	mapping *kubernetesClient.APIResourceMapping) error {
+	c.calls = append(c.calls, giveBackPatchCall{
+		patchType: string(patch.Type()), mapping: mapping,
+	})
 	if c.failOnCall == len(c.calls) {
 		return c.failWith
 	}
 	return nil
 }
 
-func TestCleanUpUsesOrdinaryPatchForGiveBackOfDiscoveredObject(t *testing.T) {
+func TestCleanUpUsesDiscoveredMappingForBothGiveBackPatches(t *testing.T) {
 	mapping := kubernetesClient.APIResourceMapping{
 		GVK:        schema.GroupVersionKind{Group: "people.example.com", Version: "v2", Kind: "Person"},
 		GVR:        schema.GroupVersionResource{Group: "people.example.com", Version: "v2", Resource: "people"},
 		Namespaced: true,
 	}
+	type request struct {
+		method, path, rawQuery, fieldManager, contentType, body string
+		bodyErr                                                 error
+	}
+	var requests []request
+	response := &unstructured.Unstructured{Object: map[string]any{"metadata": map[string]any{}}}
+	response.SetGroupVersionKind(mapping.GVK)
+	response.SetName("alice")
+	response.SetNamespace("tenant")
+	response.SetUID("uid-1")
+	response.SetLabels(map[string]string{
+		labels.LabelKeyManagedBy:                 ControllerName,
+		labels.LabelKeyRenderedReleaseUID:        "release-uid",
+		labels.LabelKeyRenderedReleaseResourceID: "person",
+		labels.LabelKeyClaimed:                   "true",
+	})
+	responseBody, err := json.Marshal(response.Object)
+	require.NoError(t, err)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, bodyErr := io.ReadAll(r.Body)
+		requests = append(requests, request{
+			method: r.Method, path: r.URL.Path, rawQuery: r.URL.RawQuery,
+			fieldManager: r.URL.Query().Get("fieldManager"), contentType: r.Header.Get("Content-Type"),
+			body: string(body), bodyErr: bodyErr,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(responseBody)
+	}))
+	t.Cleanup(server.Close)
+	plane, err := kubernetesClient.NewProxyClient(server.URL, "dataplane/test-plane", "test-ns", "test-cr", nil)
+	require.NoError(t, err)
+
 	obj := &unstructured.Unstructured{Object: map[string]any{
 		"metadata": map[string]any{
 			"name": "alice", "namespace": "tenant", "uid": "uid-1",
@@ -2072,17 +2115,25 @@ func TestCleanUpUsesOrdinaryPatchForGiveBackOfDiscoveredObject(t *testing.T) {
 		},
 	}}
 	obj.SetGroupVersionKind(mapping.GVK)
-	plane := &giveBackPatchTestClient{}
 	r := &Reconciler{}
 
-	err := r.cleanUp(context.Background(), plane, cleanup{giveBack: []*unstructured.Unstructured{obj}},
+	err = r.cleanUp(context.Background(), plane, cleanup{giveBack: []*unstructured.Unstructured{obj}},
 		map[schema.GroupVersionKind]kubernetesClient.APIResourceMapping{mapping.GVK: mapping})
 	require.NoError(t, err)
-	require.Len(t, plane.calls, 2)
-	assert.Equal(t, string(client.Apply.Type()), plane.calls[0].patchType)
-	assert.Contains(t, string(plane.calls[0].data), labels.LabelKeyClaimed)
-	assert.Equal(t, "application/json-patch+json", plane.calls[1].patchType)
-	assert.Contains(t, string(plane.calls[1].data), `"/metadata/labels/openriti.dev~1claimed"`)
+	require.Len(t, requests, 2)
+	wantPath := "/api/proxy/dataplane/test-plane/test-ns/test-cr/k8s/apis/people.example.com/v2/namespaces/tenant/people/alice"
+	for _, req := range requests {
+		assert.Equal(t, http.MethodPatch, req.method)
+		assert.Equal(t, wantPath, req.path)
+		assert.NoError(t, req.bodyErr)
+	}
+	assert.Equal(t, "renderedrelease-takeover", requests[0].fieldManager)
+	assert.Equal(t, "fieldManager=renderedrelease-takeover", requests[0].rawQuery)
+	assert.Equal(t, string(client.Apply.Type()), requests[0].contentType)
+	assert.Contains(t, requests[0].body, labels.LabelKeyClaimed)
+	assert.Empty(t, requests[1].rawQuery)
+	assert.Equal(t, "application/json-patch+json", requests[1].contentType)
+	assert.Contains(t, requests[1].body, `"/metadata/labels/openriti.dev~1claimed"`)
 }
 
 func TestCleanUpPropagatesNotFoundForGiveBackOfDiscoveredObject(t *testing.T) {
@@ -2109,6 +2160,8 @@ func TestCleanUpPropagatesNotFoundForGiveBackOfDiscoveredObject(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
 	require.Len(t, plane.calls, 1)
+	require.NotNil(t, plane.calls[0].mapping)
+	assert.Equal(t, mapping, *plane.calls[0].mapping)
 	assert.Equal(t, "application/json-patch+json", plane.calls[0].patchType)
 }
 

@@ -850,7 +850,25 @@ func (pc *ProxyClient) Patch(ctx context.Context, obj client.Object, patch clien
 	if err != nil {
 		return err
 	}
-	apiPath, err := pc.buildUpdatePath(gvk, obj.GetNamespace(), obj.GetName())
+	return pc.patchWithResourceMapping(ctx, obj, mappingForGVK(gvk), patch, opts...)
+}
+
+// PatchWithResourceMapping patches an object using a resource mapping obtained from API discovery.
+func (pc *ProxyClient) PatchWithResourceMapping(ctx context.Context, obj client.Object,
+	mapping APIResourceMapping, patch client.Patch, opts ...client.PatchOption) error {
+	gvk, err := getGVK(obj, pc.scheme)
+	if err != nil {
+		return err
+	}
+	if gvk != mapping.GVK {
+		return fmt.Errorf("object GVK %s does not match resource mapping GVK %s", gvk, mapping.GVK)
+	}
+	return pc.patchWithResourceMapping(ctx, obj, mapping, patch, opts...)
+}
+
+func (pc *ProxyClient) patchWithResourceMapping(ctx context.Context, obj client.Object,
+	mapping APIResourceMapping, patch client.Patch, opts ...client.PatchOption) error {
+	apiPath, err := pc.buildGetPathForMapping(mapping, obj.GetNamespace(), obj.GetName())
 	if err != nil {
 		return err
 	}
@@ -885,7 +903,7 @@ func (pc *ProxyClient) Patch(ctx context.Context, obj client.Object, patch clien
 	defer resp.Body.Close()
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return pc.handleErrorResponse(resp, gvk, obj.GetName())
+		return pc.handleErrorResponse(resp, mapping.GVK, obj.GetName())
 	}
 
 	respBody, err := io.ReadAll(resp.Body)

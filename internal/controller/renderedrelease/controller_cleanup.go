@@ -85,8 +85,8 @@ func (r *Reconciler) cleanUp(ctx context.Context, planeClient client.Client, pla
 	var errs []error
 	for _, obj := range plan.giveBack {
 		var err error
-		if _, listedWithMapping := mappings[obj.GroupVersionKind()]; listedWithMapping {
-			err = giveBackAfterMappedList(ctx, planeClient, obj)
+		if mapping, listedWithMapping := mappings[obj.GroupVersionKind()]; listedWithMapping {
+			err = giveBackAfterMappedList(ctx, planeClient, obj, mapping)
 		} else {
 			err = giveBack(ctx, planeClient, obj)
 		}
