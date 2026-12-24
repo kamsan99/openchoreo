@@ -476,7 +476,7 @@ func (pc *ProxyClient) getDiscoveryDocumentWithAccept(ctx context.Context, path,
 // current negative result from legacy per-version documents that may be stale.
 // Legacy discovery alone cannot confirm absence.
 func (pc *ProxyClient) findAggregatedResourceMapping(ctx context.Context, path string, requested schema.GroupVersionKind, advertisedVersions []string) (APIResourceMapping, bool, error) {
-	accept := k8sdiscovery.AcceptV2 + "," + k8sdiscovery.AcceptV1
+	accept := k8sdiscovery.AcceptV2 + "," + acceptAggregatedDiscoveryV2Beta1 + "," + k8sdiscovery.AcceptV1
 	statusCode, contentType, body, err := pc.getDiscoveryDocumentWithAccept(ctx, path, accept)
 	if err != nil {
 		return APIResourceMapping{}, false, err
@@ -498,6 +498,8 @@ func (pc *ProxyClient) findAggregatedResourceMapping(ctx context.Context, path s
 	return APIResourceMapping{}, false, nil
 }
 
+const acceptAggregatedDiscoveryV2Beta1 = "application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList"
+
 type validatedAggregatedGroupDiscovery struct {
 	versionByName      map[string]apidiscoveryv2.APIVersionDiscovery
 	aggregatedVersions []string
@@ -508,15 +510,24 @@ type validatedAggregatedGroupDiscovery struct {
 // requested group's version inventory before inspecting resources.
 func validateAggregatedGroupDiscovery(path, contentType string, body []byte,
 	requested schema.GroupVersionKind) (validatedAggregatedGroupDiscovery, error) {
-	aggregatedGVK := schema.GroupVersionKind{Group: "apidiscovery.k8s.io", Version: "v2", Kind: "APIGroupDiscoveryList"}
-	isAggregated, err := k8sdiscovery.ContentTypeIsGVK(contentType, aggregatedGVK)
-	if err != nil {
-		return validatedAggregatedGroupDiscovery{}, fmt.Errorf("invalid aggregated API discovery Content-Type %q: %w", contentType, err)
+	var aggregatedGVK schema.GroupVersionKind
+	for _, version := range []string{"v2", "v2beta1"} {
+		candidate := schema.GroupVersionKind{Group: "apidiscovery.k8s.io", Version: version, Kind: "APIGroupDiscoveryList"}
+		isAggregated, err := k8sdiscovery.ContentTypeIsGVK(contentType, candidate)
+		if err != nil {
+			return validatedAggregatedGroupDiscovery{}, fmt.Errorf("invalid aggregated API discovery Content-Type %q: %w", contentType, err)
+		}
+		if isAggregated {
+			aggregatedGVK = candidate
+			break
+		}
 	}
-	if !isAggregated {
+	if aggregatedGVK.Empty() {
 		return validatedAggregatedGroupDiscovery{}, fmt.Errorf("aggregated API discovery for %q returned legacy or unsupported Content-Type %q; cannot confirm resource absence", path, contentType)
 	}
 
+	// v2beta1 and v2 share this JSON wire shape. Decode both into the v2 internal
+	// representation, then validate the exact negotiated API version from TypeMeta.
 	var document apidiscoveryv2.APIGroupDiscoveryList
 	if err := json.Unmarshal(body, &document); err != nil {
 		return validatedAggregatedGroupDiscovery{}, fmt.Errorf("failed to decode aggregated API discovery for %q: %w", path, err)

@@ -74,7 +74,11 @@ func aggregatedDiscoveryVersion(version, freshness, resources string) string {
 }
 
 func aggregatedDiscoveryDocument(group string, versions ...string) string {
-	return fmt.Sprintf(`{"apiVersion":"apidiscovery.k8s.io/v2","kind":"APIGroupDiscoveryList","items":[{"metadata":{"name":%q},"versions":[%s]}]}`, group, strings.Join(versions, ","))
+	return aggregatedDiscoveryDocumentWithAPIVersion("apidiscovery.k8s.io/v2", group, versions...)
+}
+
+func aggregatedDiscoveryDocumentWithAPIVersion(apiVersion, group string, versions ...string) string {
+	return fmt.Sprintf(`{"apiVersion":%q,"kind":"APIGroupDiscoveryList","items":[{"metadata":{"name":%q},"versions":[%s]}]}`, apiVersion, group, strings.Join(versions, ","))
 }
 
 func boolPtr(b bool) *bool { return &b }
@@ -1254,7 +1258,7 @@ func TestProxyClientRequiresCurrentAggregatedDiscoveryForNamedAbsence(t *testing
 	const groupPath = "/api/proxy/dataplane/test-plane/test-ns/test-cr/k8s/apis/widgets.example.com"
 	const aggregatePath = "/api/proxy/dataplane/test-plane/test-ns/test-cr/k8s/apis"
 	const groupDocument = `{"name":"widgets.example.com","preferredVersion":{"groupVersion":"widgets.example.com/v3","version":"v3"},"versions":[{"groupVersion":"widgets.example.com/v2","version":"v2"},{"groupVersion":"widgets.example.com/v3","version":"v3"}]}`
-	const aggregateAccept = k8sdiscovery.AcceptV2 + "," + k8sdiscovery.AcceptV1
+	const aggregateAccept = k8sdiscovery.AcceptV2 + "," + acceptAggregatedDiscoveryV2Beta1 + "," + k8sdiscovery.AcceptV1
 
 	tests := []struct {
 		name          string
@@ -1270,6 +1274,21 @@ func TestProxyClientRequiresCurrentAggregatedDiscoveryForNamedAbsence(t *testing
 			aggregateBody: aggregatedDiscoveryDocument("widgets.example.com",
 				aggregatedDiscoveryVersion("v3", "Current", `[]`),
 				aggregatedDiscoveryVersion("v2", "Current", `[]`)),
+		},
+		{
+			name:          "current v2beta1 resource discovery confirms genuine absence",
+			aggregateType: acceptAggregatedDiscoveryV2Beta1,
+			aggregateBody: aggregatedDiscoveryDocumentWithAPIVersion("apidiscovery.k8s.io/v2beta1", "widgets.example.com",
+				aggregatedDiscoveryVersion("v3", "Current", `[]`),
+				aggregatedDiscoveryVersion("v2", "Current", `[]`)),
+		},
+		{
+			name:          "stale v2beta1 discovery cannot confirm genuine absence",
+			aggregateType: acceptAggregatedDiscoveryV2Beta1,
+			aggregateBody: aggregatedDiscoveryDocumentWithAPIVersion("apidiscovery.k8s.io/v2beta1", "widgets.example.com",
+				aggregatedDiscoveryVersion("v3", "Stale", `[]`),
+				aggregatedDiscoveryVersion("v2", "Current", `[]`)),
+			wantError: "cannot confirm resource absence",
 		},
 		{
 			name:          "resource-level discovery catches movement between an unchanged advertised version set",
